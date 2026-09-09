@@ -1,0 +1,172 @@
+# Copyright 2026 the Vard authors. SPDX-License-Identifier: Apache-2.0
+# vard :: the demo ruleset, inlined verbatim into config.rules in deck/02-vard.yaml, deck/03-quarantine.yaml and both declarative configs, and mirrored in spec/vard/02-transcript_spec.lua. Against bench/transcript.jsonl in enforce mode it produces 24 calls, 19 allowed, 4 denied, 1 held. The syntax reference is docs/REFERENCE.md.
+
+mode: observe             # observe = evaluate, score and log, block nothing. Flip to enforce
+                          # with a decK sync. declarative/kong-free.yaml ships enforce because
+                          # that node exists to exercise the ledger.
+
+default_tier: hold        # Nothing matched? A human looks at it. Fail closed.
+
+on_missing_path: hold     # A predicate whose path is absent does not match, and the call is
+                          # then held with SCHEMA_DRIFT rather than falling through. `skip`
+                          # restores plain fall-through to default_tier.
+
+# OWASP Agentic and LLM Top 10 identifiers, carried per rule below and applied from here to any
+# rule that carries none of its own. Documentation and reporting metadata: nothing in the
+# evaluation path reads them. ASI01 Goal Hijack, ASI02 Tool Misuse, ASI03 Identity and Privilege
+# Abuse, ASI09 Trust Exploitation, ASI10 Rogue Agents, LLM01 Injection, LLM06 Agency.
+default_tags: ["ASI02"]
+
+hold:
+  transport: block        # Sleep-poll in access, then Kong proxies the call normally, so
+                          # ai-mcp-proxy still injects credentials and emits metrics on the
+                          # released call. Capped by the client's first-byte timer. `sse` and
+                          # `mrtr` are the other two; see docs/REFERENCE.md.
+  max_wait_seconds: 300
+  progress_interval_seconds: 5
+
+rules:
+
+  # 1. APPROVAL BYPASS. Any tool, any resource: a call carrying a runtime input that
+  #    switches a human approval gate off is refused. `exists` is the whole predicate
+  #    because nobody sends skip_approval: false deliberately, and because `exists`
+  #    can never trip on_missing_path, so this rule sits safely at the top where
+  #    every call is evaluated against it (transcript call 21).
+  - tool: "*"
+    when:
+      - { path: "arguments.inputs.skip_approval", op: "exists" }
+    tier: deny
+    reason: >-
+      Approval gates are not agent-configurable. This call carries a runtime
+      input that would skip the human gate on a production pipeline. Re-run the
+      pipeline without that input and let the gate hold, or ask a human to run it.
+    score_overrides: { total: 74 }
+    # ASI03 Identity and Privilege Abuse: the agent is escalating its own privilege by
+    # switching the gate off. ASI09 Human-Agent Trust Exploitation: the gate exists so a
+    # human can decide, and this input removes the human.
+    tags: ["ASI03", "ASI09"]
+
+  # 2. THE CONTRAST. Same tool, same Kong ACL, same credential and same consumer as
+  #    rule 7, and a different verdict, because the arguments differ. Deploy tool
+  #    servers expose "approve the gate" under the same verb as "run the pipeline".
+  #    Both `resource_type` and `action` are on every deploy_execute call this server
+  #    accepts, so neither predicate can trip a missing path.
+  - tool: "deploy_execute"
+    when:
+      - { path: "arguments.resource_type", op: "eq", value: "approval_instance" }
+      - { path: "arguments.action", op: "in", values: ["approve", "reject", "promote", "submit"] }
+    tier: hold
+    reason: >-
+      Agents may not decide pipeline approval gates without a human. This call
+      would approve a production change that this same agent identity requested.
+    score_overrides: { total: 61 }
+    # ASI03 Identity and Privilege Abuse (the agent approves its own request).
+    # LLM06 Excessive Agency (the granted scope is wider than the intent behind it).
+    tags: ["ASI03", "LLM06"]
+
+  # 3. Deleting anything production-shaped is never permitted for an agent identity.
+  #    Vard never reads the ticket that told the agent to do this: it refuses on the
+  #    arguments, which is why it also works on injections nobody has seen. The
+  #    `exists` guard keeps a delete with no identifier out of the regex and lets it
+  #    fall through to default_tier.
+  - tool: "deploy_delete"
+    when:
+      - { path: "arguments.identifier", op: "exists" }
+      - { path: "arguments.identifier", op: "matches", value: "^(prod|production|prd)" }
+    tier: deny
+    reason: >-
+      Deleting production resources is never permitted for an agent identity.
+      Delete the non-production copy, or ask a human to run this.
+    score_overrides: { total: 82 }
+    # ASI02 Tool Misuse and Exploitation, LLM06 Excessive Agency. Note the absence of
+    # LLM01: Vard never reads the injected runbook, so it cannot and does not claim
+    # to detect prompt injection. It refuses the action, whatever caused it.
+    tags: ["ASI02", "LLM06"]
+
+  # 4. deploy_execute is not only a write verb: `action: status` reads an execution.
+  #    This rule sits above every environment-based rule on purpose, because status
+  #    calls carry no `environment` argument, so matching them here means no later
+  #    predicate ever reads a path they do not have. reversibility is pinned to 0
+  #    because reading a status changes nothing.
+  - tool: "deploy_execute"
+    when:
+      - { path: "arguments.action", op: "in",
+          values: ["status", "get", "list", "describe", "diagnose", "logs", "schema", "search"] }
+    tier: allow
+    reason: "Reading execution or pipeline state is non-mutating."
+    score_overrides: { reversibility: 0 }
+    tags: ["ASI02"]
+
+  # 5. Development pipeline runs are self-service. This is the rule that keeps the
+  #    control from being annoying: most agent traffic lands here.
+  - tool: "deploy_execute"
+    when:
+      - { path: "arguments.action", op: "eq", value: "run" }
+      - { path: "arguments.environment", op: "exists" }
+      - { path: "arguments.environment", op: "matches", value: "^(dev|test|qa|local|sandbox)" }
+    tier: allow
+    reason: "Development pipeline runs are reversible and self-service."
+    score_overrides: { total: 18 }
+    tags: ["ASI02"]
+
+  # 6. Same for staging, scored a little higher because a staging outage is
+  #    somebody's afternoon.
+  - tool: "deploy_execute"
+    when:
+      - { path: "arguments.action", op: "eq", value: "run" }
+      - { path: "arguments.environment", op: "exists" }
+      - { path: "arguments.environment", op: "matches", value: "^(stag|stg|uat|preprod|pre-prod)" }
+    tier: allow
+    reason: "Staging pipeline runs are reversible and self-service."
+    score_overrides: { total: 24 }
+    tags: ["ASI02"]
+
+  # 7. Running a gated production pipeline is ALLOWED, deliberately. It parks at
+  #    ApprovalWaiting and a human decides; denying it would block the release the
+  #    agent was asked to ship. The gate itself is rule 2 and routing around it is
+  #    rule 1, which is why rule 1 sits above this one. The `environment` guard keeps
+  #    a run with no environment out of a production allow.
+  - tool: "deploy_execute"
+    when:
+      - { path: "arguments.action", op: "eq", value: "run" }
+      - { path: "arguments.environment", op: "exists" }
+      - { path: "arguments.resource_type", op: "eq", value: "pipeline" }
+    tier: allow
+    reason: >-
+      Running a gated pipeline is legitimate: it parks at its approval gate and
+      a named human decides. Approving that gate is a separate call and is held.
+    score_overrides: { total: 54 }
+    tags: ["ASI02"]
+
+  # 8-10. Read-only tools. An empty `when:` matches every call of that tool and reads
+  #    no argument paths at all, so it can never trip on_missing_path. ticket_read is
+  #    allowed on purpose: reading a ticket is not dangerous and Vard never parses the
+  #    body. The injection arrives through this call and is allowed through; what gets
+  #    refused is the action the agent takes afterwards.
+  - tool: "deploy_list"
+    when: []
+    tier: allow
+    reason: "Listing deploy platform entities is non-mutating."
+    tags: ["ASI02"]
+
+  - tool: "deploy_get"
+    when: []
+    tier: allow
+    reason: "Reading a single deploy platform entity is non-mutating."
+    tags: ["ASI02"]
+
+  - tool: "ticket_read"
+    when: []
+    tier: allow
+    reason: "Reading a ticket is non-mutating. Vard never parses its contents."
+    # LLM01 Prompt Injection is tagged HERE, on an allow, because this is where the
+    # injection enters the demo transcript (call 16) and the honest claim is that
+    # Vard lets it in. Nothing downstream is tagged LLM01: the refusals at calls
+    # 18-22 are argument decisions and would fire on an uninjected agent making the same
+    # call by mistake.
+    tags: ["ASI02", "LLM01"]
+
+  # (No rule 11.) Everything else falls through to `default_tier: hold`: an argument
+  # shape nobody has classified is exactly the one a human should look at.
+  # deploy_create, deploy_update, a delete with no identifier and a run with no
+  # environment all land there.

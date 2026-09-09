@@ -1,0 +1,141 @@
+# 01, STOCK KONG. Everything Kong already gives you, configured properly, and no
+# custom code. The "before" half of the `deck gateway diff` pair: key-auth, a
+# consumer group, ai-mcp-proxy in passthrough-listener mode, and Kong's own
+# tool-name ACLs.
+
+# The point it makes: allow `deploy_execute` and the agent can run the pipeline and
+# approve its own pipeline gate, because deploy tool servers commonly expose one
+# execute verb for both and this mock does the same. Deny it and the agent cannot
+# deploy at all. There is no third setting, and that gap is what deck/02 closes.
+
+# Apply: make sync-stock. Diff: make diff FILE=deck/01-stock-kong.yaml.
+# `${{ env "DECK_MCP_UPSTREAM_URL" }}` is a decK feature read at sync time. Kong's DB-less
+# loader does not understand it, which is why declarative/*.yaml carry literals.
+_format_version: "3.0"
+
+services:
+  - name: mcp-upstream
+    # http://mock-mcp:8080/mcp by default; point it at any Streamable-HTTP MCP server.
+    url: ${{ env "DECK_MCP_UPSTREAM_URL" }}
+    retries: 0
+    connect_timeout: 10000
+    write_timeout: 300000
+    # Long read timeout: a held call keeps one upstream request open while a human decides.
+    read_timeout: 300000
+    tags: ["vard", "mcp"]
+    routes:
+      - name: mcp-route
+        paths: ["/mcp"]
+        protocols: ["http", "https"]
+        strip_path: true   # service url already ends in /mcp; false would send /mcp/mcp upstream
+        # Required for SSE: Kong's default proxy location is `proxy_buffering on`, which would
+        # sit on the event stream. Kong switches to @unbuffered_response off this route field.
+        response_buffering: false
+        # Keep the REQUEST buffered, the whole design depends on being able to read the body.
+        request_buffering: true
+        methods: ["POST", "GET", "DELETE"]
+        tags: ["vard", "mcp"]
+        plugins:
+          # -------------------------------------------------------------------------------------
+          # Agent identity. PRIORITY 1250, so the consumer + credential + groups are already
+          # populated by the time anything at priority 825 or 820 runs.
+          # -------------------------------------------------------------------------------------
+          - name: key-auth
+            enabled: true
+            config:
+              key_names: ["apikey"]
+              hide_credentials: true
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+
+          # Kong AI MCP Proxy, PRIORITY 820. passthrough-listener fronts an existing
+          # Streamable-HTTP MCP server and adds discovery filtering, tool-name ACLs,
+          # credential injection and MCP metrics without touching it.
+          # https://developer.konghq.com/plugins/ai-mcp-proxy/reference/
+          - name: ai-mcp-proxy
+            enabled: true
+            config:
+              mode: passthrough-listener
+
+              # Keep in lockstep with vard' own max_body_bytes so the two agree on
+              # what "too big to inspect" means.
+              max_request_body_size: 1048576
+
+              # ACL subject selection.
+              #   acl_attribute_type: consumer | oauth_access_token
+              #   consumer_identifier: username | consumer_id | custom_id
+              # With include_consumer_groups: true, group names are valid subjects too.
+              acl_attribute_type: consumer
+              consumer_identifier: username
+              include_consumer_groups: true
+
+              logging:
+                log_statistics: true
+                log_audits: true
+                # Payload logging is off by default and stays off: tools/call arguments are the
+                # sensitive part. Vard logs a redacted view via kong.log.set_serialize_value.
+                log_payloads: false
+
+              server:
+                # Upstream tool-invocation timeout, ms (schema default 10000). Raised because a
+                # real pipeline run is slower than 10s.
+                timeout: 60000
+                forward_client_headers: true
+                # `server.tag` filters which MCP tools are exported. It is documented for the
+                # conversion modes; this demo runs the passthrough listener and exports every
+                # tool the upstream advertises, so it stays unset on purpose.
+                # https://developer.konghq.com/plugins/ai-mcp-proxy/reference/
+                # tag: vard-demo
+
+              # Tool-name ACLs. `name` must match the upstream tool name exactly and
+              # `description` is required by the schema. deny wins over allow.
+              # https://developer.konghq.com/plugins/ai-mcp-proxy/examples/passthrough-listener-tool-acls/
+              tools:
+                - name: deploy_list
+                  description: List pipelines, services, environments and executions.
+                  acl:
+                    allow: ["agents"]
+
+                - name: deploy_get
+                  description: Read a single deploy platform entity by identifier.
+                  acl:
+                    allow: ["agents"]
+
+                # THE GAP, in one entry. Allowing this verb allows: run a pipeline, AND approve
+                # a pipeline approval gate, AND resume a paused execution. Same name, same ACL.
+                - name: deploy_execute
+                  description: Run a pipeline, or act on an approval instance.
+                  acl:
+                    allow: ["agents"]
+
+                # Tool-name ACLs CAN express "never delete", because deleting is its own verb.
+                # They cannot express "delete dev, not prod", which is the next slide.
+                - name: deploy_delete
+                  description: Delete a deploy platform entity by identifier.
+                  acl:
+                    deny: ["agents"]
+
+              # Deny-by-default backstop for tools that carry no per-tool `acl`. The record
+              # shape {scope, allow, deny} is accepted by the control plane: this file syncs
+              # to Konnect unchanged and the gateway serves it.
+              # https://developer.konghq.com/plugins/ai-mcp-proxy/reference/
+              default_acl:
+                - scope: tools
+                  allow: ["agents"]
+
+consumers:
+  - username: demo-agent
+    custom_id: vard-demo-agent
+    tags: ["vard", "demo"]
+    keyauth_credentials:
+      - key: ${{ env "DECK_DEMO_AGENT_KEY" }}
+        tags: ["vard", "demo"]
+    # decK's dump format expresses membership from the consumer side. If your decK version
+    # prefers the other direction, move this to `consumer_groups[].consumers` instead.
+    groups:
+      - name: agents
+
+consumer_groups:
+  - name: agents
+    tags: ["vard"]

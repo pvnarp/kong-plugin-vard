@@ -1,0 +1,272 @@
+# Vard, local dev stack.
+
+#   make up          profile `konnect` : data plane attached to a Konnect control plane
+#   make up-local    profile `local`   : DB-less, ./declarative/kong.yaml, needs a licence
+#   make up-free     profile `free`    : DB-less, ./declarative/kong-free.yaml, no licence
+#   make up-streamed profile `streamed`: the Konnect node with the plugin streamed from the CP
+
+# Compose cannot give one service two mutually exclusive environment blocks, so each node is
+# its own service sharing the `x-vard-kong` anchor. Only one runs at a time; they all publish
+# the same four host ports, and the Makefile picks the right one for `make logs` and
+# `make reload`.
+
+# Four published host ports, every one of them a ${VAR:-default} read from .env:
+# KONG_PROXY_PORT (8000), KONG_ADMIN_PORT (8001), KONG_PROXY_TLS_PORT (8443) and
+# MOCK_MCP_PORT (8080). Inside the network the containers always listen on 8000/8001/8443
+# and 8080, so a service URL like http://mock-mcp:8080/mcp never moves. The Makefile reads
+# the same four out of .env at parse time, so `make demo` and the URLs `make up-free` prints
+# follow whatever is set here. Change all four together: the TLS one is the easy one to miss
+# and Docker's `port is already allocated` does not mention .env.
+
+# Compose interpolates every service before it filters by profile, so a `${VAR:?}` guard on the
+# Konnect node would break `docker compose --profile free config` on a machine with no
+# credentials. The guards live in the Makefile's `up` target instead.
+
+# Images are pinned by exact tag (kong/kong-gateway:3.15.0.5, kong/kong-ai-gateway:2.0.3). To
+# pin harder, replace a tag with its digest: `docker buildx imagetools inspect <image>:<tag>`
+# prints it, then set KONG_VERSION or AI_GATEWAY_VERSION to `3.15.0.5@sha256:<digest>` (Compose
+# accepts `image:tag@sha256:...`).
+
+name: vard
+
+# ---------------------------------------------------------------------------------------------
+# Everything Vard needs from the gateway, regardless of how the gateway is configured.
+# ---------------------------------------------------------------------------------------------
+x-vard-kong: &vard-kong
+  image: kong/kong-gateway:${KONG_VERSION:-3.15.0.5}
+  restart: unless-stopped
+  volumes:
+    # Mounted custom plugin. Layout must be <mount>/kong/plugins/vard/{handler,schema}.lua
+    # so that `require "kong.plugins.vard.handler"` resolves under KONG_LUA_PACKAGE_PATH.
+    - ./kong:/opt/vard/kong:ro
+  ports:
+    - "${KONG_PROXY_PORT:-8000}:8000"
+    - "${KONG_PROXY_TLS_PORT:-8443}:8443"
+  healthcheck:
+    test: ["CMD", "kong", "health"]
+    interval: 10s
+    timeout: 5s
+    retries: 12
+    start_period: 20s
+
+x-vard-kong-env: &vard-kong-env
+  # --- custom plugin (dev loop: mount + `kong reload`) -----------------------------------------
+  KONG_PLUGINS: bundled,vard
+  KONG_LUA_PACKAGE_PATH: "/opt/vard/?.lua;;"
+
+  # --- things vard needs on day 1 ----------------------------------------------------
+  # Kong's default client_body_buffer_size is 8k; a tools/call with a real `arguments` blob
+  # silently overflows it and kong.request.get_raw_body() starts returning nil. Set it on day 1.
+  KONG_NGINX_HTTP_CLIENT_BODY_BUFFER_SIZE: "1m"
+  # Node-wide shared dict for the approval store (covers every nginx worker on this node).
+  KONG_NGINX_HTTP_LUA_SHARED_DICT: "vard 16m"
+  # Only relevant once the plugin is delivered via Plugin Streaming (sandboxed require).
+  # Loosen to `on` on a demo DP you own if the sandbox refuses `resty.http`.
+  KONG_UNTRUSTED_LUA: ${KONG_UNTRUSTED_LUA:-on}
+  KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES: ${KONG_UNTRUSTED_LUA_SANDBOX_REQUIRES:-cjson.safe,resty.http,resty.sha256,resty.openssl.hmac}
+
+  # --- logging ---------------------------------------------------------------------------------
+  KONG_LOG_LEVEL: ${KONG_LOG_LEVEL:-notice}
+  KONG_PROXY_ACCESS_LOG: /dev/stdout
+  KONG_PROXY_ERROR_LOG: /dev/stderr
+  KONG_ADMIN_ACCESS_LOG: /dev/stdout
+  KONG_ADMIN_ERROR_LOG: /dev/stderr
+
+  # --- listeners -------------------------------------------------------------------------------
+  KONG_PROXY_LISTEN: "0.0.0.0:8000, 0.0.0.0:8443 ssl"
+
+services:
+  # kong: hybrid data plane attached to a Konnect control plane. `make up`
+  # The four cluster values and the mTLS keypair come from Konnect, Gateway Manager,
+  # your control plane, Data plane nodes, "New data plane node".
+  kong:
+    <<: *vard-kong
+    profiles: ["konnect"]
+    environment:
+      <<: *vard-kong-env
+      KONG_ROLE: data_plane
+      KONG_DATABASE: "off"
+      # Vitals is served by Konnect for a Konnect-managed DP; leave it off on the node.
+      KONG_VITALS: "off"
+      KONG_KONNECT_MODE: "on"
+      KONG_CLUSTER_MTLS: pki
+      KONG_CLUSTER_CONTROL_PLANE: ${KONG_CLUSTER_CONTROL_PLANE:-}
+      KONG_CLUSTER_SERVER_NAME: ${KONG_CLUSTER_SERVER_NAME:-}
+      KONG_CLUSTER_TELEMETRY_ENDPOINT: ${KONG_CLUSTER_TELEMETRY_ENDPOINT:-}
+      KONG_CLUSTER_TELEMETRY_SERVER_NAME: ${KONG_CLUSTER_TELEMETRY_SERVER_NAME:-}
+      KONG_CLUSTER_CERT: ${KONG_CLUSTER_CERT:-/etc/kong/certs/tls.crt}
+      KONG_CLUSTER_CERT_KEY: ${KONG_CLUSTER_CERT_KEY:-/etc/kong/certs/tls.key}
+      KONG_LUA_SSL_TRUSTED_CERTIFICATE: system
+      # A data_plane node has no Admin API, configuration arrives from the control plane.
+      # decK therefore targets Konnect here (`make sync-vard`), not localhost:8001.
+      KONG_ADMIN_LISTEN: "off"
+    volumes:
+      - ./kong:/opt/vard/kong:ro
+      - ./certs:/etc/kong/certs:ro
+
+  # kong-streamed: the same Konnect data plane as `kong`, with the plugin delivered by
+  # Kong Gateway 3.15 Plugin Streaming instead of the ./kong bind mount. `make up-streamed`.
+  # No ./kong volume and no KONG_LUA_PACKAGE_PATH, because the control plane ships the two
+  # modules down the cluster channel. KONG_PLUGINS is plain `bundled`: naming a streamed
+  # plugin there makes the node require a module that is not on disk and refuse to boot.
+
+  # KONG_CUSTOM_PLUGIN_STREAMING_ENABLED defaults to off in 3.15, which is why the running
+  # `kong` service is unaffected by anything uploaded to the control plane.
+  # KONG_UNTRUSTED_LUA stays `on`, so the pcall'd requires in handler.lua are unrestricted.
+  # `make upload-plugin` must have succeeded first, and the control plane must not also carry
+  # a `vard` entry under /core-entities/plugin-schemas. NOT YET BOOTED, config-validated only.
+  kong-streamed:
+    <<: *vard-kong
+    profiles: ["streamed"]
+    environment:
+      <<: *vard-kong-env
+      # The plugin arrives over the cluster channel, so it must not be in KONG_PLUGINS and there
+      # is no package path to extend. These two override the shared anchor above.
+      KONG_PLUGINS: bundled
+      KONG_LUA_PACKAGE_PATH: ";;"
+      KONG_CUSTOM_PLUGIN_STREAMING_ENABLED: ${KONG_CUSTOM_PLUGIN_STREAMING_ENABLED:-on}
+      KONG_ROLE: data_plane
+      KONG_DATABASE: "off"
+      KONG_VITALS: "off"
+      KONG_KONNECT_MODE: "on"
+      KONG_CLUSTER_MTLS: pki
+      KONG_CLUSTER_CONTROL_PLANE: ${KONG_CLUSTER_CONTROL_PLANE:-}
+      KONG_CLUSTER_SERVER_NAME: ${KONG_CLUSTER_SERVER_NAME:-}
+      KONG_CLUSTER_TELEMETRY_ENDPOINT: ${KONG_CLUSTER_TELEMETRY_ENDPOINT:-}
+      KONG_CLUSTER_TELEMETRY_SERVER_NAME: ${KONG_CLUSTER_TELEMETRY_SERVER_NAME:-}
+      KONG_CLUSTER_CERT: ${KONG_CLUSTER_CERT:-/etc/kong/certs/tls.crt}
+      KONG_CLUSTER_CERT_KEY: ${KONG_CLUSTER_CERT_KEY:-/etc/kong/certs/tls.key}
+      KONG_LUA_SSL_TRUSTED_CERTIFICATE: system
+      KONG_ADMIN_LISTEN: "off"
+    volumes:
+      # Certs only. No ./kong mount: that is the whole point of this profile.
+      - ./certs:/etc/kong/certs:ro
+
+  # -------------------------------------------------------------------------------------------
+  # kong-local, DB-less node driven by ./declarative/kong.yaml.  `make up-local`
+  # Offline-safe path. Enterprise plugins (ai-mcp-proxy, consumer groups) require
+  # KONG_LICENSE_DATA; without it, comment those out of declarative/kong.yaml.
+  # -------------------------------------------------------------------------------------------
+  kong-local:
+    <<: *vard-kong
+    profiles: ["local"]
+    environment:
+      <<: *vard-kong-env
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong.yaml
+      KONG_VITALS: "off"
+      # Admin API is read-only in DB-less mode, but it is how you prove the plugin loaded
+      # (spike step S3: curl :8001 | jq '.plugins.available_on_server') and how `deck gateway diff`
+      # reads current state.
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+      # Optional: paste a self-hosted Enterprise licence blob to unlock ai-mcp-proxy offline.
+      KONG_LICENSE_DATA: ${KONG_LICENSE_DATA:-}
+    volumes:
+      - ./kong:/opt/vard/kong:ro
+      - ./declarative:/kong/declarative:ro
+    ports:
+      - "${KONG_PROXY_PORT:-8000}:8000"
+      - "${KONG_ADMIN_PORT:-8001}:8001"
+      - "${KONG_PROXY_TLS_PORT:-8443}:8443"
+
+  # kong-free: DB-less node driven by ./declarative/kong-free.yaml. `make up-free`
+  # Identical to kong-local except that it carries no KONG_LICENSE_DATA, so its config has no
+  # Enterprise entities: no ai-mcp-proxy, no consumer groups. Everything Vard itself needs is
+  # free-tier. This is the offline path; what it cannot prove is the ai-mcp-proxy
+  # passthrough-listener gate, which needs Konnect or a licence.
+  kong-free:
+    <<: *vard-kong
+    profiles: ["free"]
+    environment:
+      <<: *vard-kong-env
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong-free.yaml
+      KONG_VITALS: "off"
+      # Admin API is read-only in DB-less mode; spike S3 reads it to prove the plugin loaded.
+      KONG_ADMIN_LISTEN: "0.0.0.0:8001"
+    volumes:
+      - ./kong:/opt/vard/kong:ro
+      - ./declarative:/kong/declarative:ro
+    ports:
+      - "${KONG_PROXY_PORT:-8000}:8000"
+      - "${KONG_ADMIN_PORT:-8001}:8001"
+      - "${KONG_PROXY_TLS_PORT:-8443}:8443"
+
+  # -------------------------------------------------------------------------------------------
+  # ai-dp: the Kong AI Gateway 2.0 data plane for the model lane. `make up` starts it with the
+  # gateway. It attaches to the AI gateway `vard-models` in Konnect AI Manager, which holds the
+  # three model providers and their API keys; this node never sees a provider key in its own
+  # config. The 3.15 node in front of it proxies /llm/{claude,gemini,openai} here, so the keys
+  # stay with Kong and the observer still meters every call.
+  #
+  # The models carry their own inbound auth strategy, vard-key-auth, created by
+  # scripts/ai-dp-bootstrap.sh and bound from each model's access.auth_strategies. The 3.15 hop
+  # authenticates with key-auth and acl first, the second-hop key is added by request-transformer,
+  # and this port is not published. The second hop is authenticated, not trusted.
+  #
+  # scripts/ai-dp-bootstrap.sh writes the five AI_DP_* values and the certificate pair.
+  # -------------------------------------------------------------------------------------------
+  ai-dp:
+    image: kong/kong-ai-gateway:${AI_GATEWAY_VERSION:-2.0.3}
+    profiles: ["konnect", "streamed"]
+    restart: unless-stopped
+    environment:
+      KONG_ROLE: data_plane
+      KONG_DATABASE: "off"
+      KONG_VITALS: "off"
+      KONG_KONNECT_MODE: "on"
+      KONG_CLUSTER_MTLS: pki
+      KONG_CLUSTER_CONTROL_PLANE: ${AI_DP_CLUSTER_CONTROL_PLANE:-}
+      KONG_CLUSTER_SERVER_NAME: ${AI_DP_CLUSTER_SERVER_NAME:-}
+      KONG_CLUSTER_TELEMETRY_ENDPOINT: ${AI_DP_CLUSTER_TELEMETRY_ENDPOINT:-}
+      KONG_CLUSTER_TELEMETRY_SERVER_NAME: ${AI_DP_CLUSTER_TELEMETRY_SERVER_NAME:-}
+      # Its own keypair, separate from the gateway node's: a different control plane.
+      KONG_CLUSTER_CERT: /etc/kong/certs/tls.crt
+      KONG_CLUSTER_CERT_KEY: /etc/kong/certs/key.crt
+      KONG_LUA_SSL_TRUSTED_CERTIFICATE: system
+      KONG_LOG_LEVEL: ${KONG_LOG_LEVEL:-notice}
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      # Loopback only, and only inside the container: enough for `kong health`, reachable
+      # from nowhere else.
+      KONG_ADMIN_LISTEN: "127.0.0.1:8001"
+    volumes:
+      - ./certs/ai:/etc/kong/certs:ro
+    # No host port: only the gateway node talks to this, over the compose network as
+    # http://ai-dp:8000. Uncomment to poke it by hand from the host.
+    # ports:
+    #   - "127.0.0.1:8010:8000"
+    healthcheck:
+      test: ["CMD", "kong", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  # -------------------------------------------------------------------------------------------
+  # mock-mcp, the offline, deterministic Streamable-HTTP MCP server (owned by mock-deploy-mcp/).
+  # Exposes the demo verbs incl. deploy_execute with resource_type=approval_instance.
+  # Runs under every gateway profile so no run ever needs the network.
+  # -------------------------------------------------------------------------------------------
+  mock-mcp:
+    build: ./mock-deploy-mcp
+    profiles: ["konnect", "streamed", "local", "free"]
+    restart: unless-stopped
+    environment:
+      PORT: "8080"
+      MCP_PROTOCOL_VERSION: ${MCP_PROTOCOL_VERSION:-2025-06-18}
+    ports:
+      - "${MOCK_MCP_PORT:-8080}:8080"
+    healthcheck:
+      # busybox wget is present in both node:*-alpine and python:*-alpine base images.
+      # mock-deploy-mcp must answer GET /health with 2xx.
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:8080/health >/dev/null 2>&1 || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+# No `networks.default.name` and no `container_name` on any service: both used to hard-code
+# the `vard` project, which broke a second stack on the same host (COMPOSE_PROJECT_NAME=vard-w2b
+# and friends). Compose derives the network as `<project>_default` on its own; the Makefile
+# reads that name back with `docker compose config --format json` rather than assuming it.

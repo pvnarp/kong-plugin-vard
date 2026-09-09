@@ -1,0 +1,41 @@
+{
+  "//": [
+    "Point Claude Code at Kong, not at the upstream MCP server. Copy to .mcp.json",
+    "(project scope) or merge into ~/.claude.json, then: claude mcp list.",
+    "",
+    "The agent talks ONLY to the gateway. It never learns the upstream URL, never",
+    "holds the upstream credential, and cannot turn the policy off - that is the",
+    "whole point of enforcing at the network layer instead of in the agent loop.",
+    "",
+    "TIMEOUT - read this before the demo:",
+    "  Claude Code applies a 60-SECOND FIRST-BYTE timer to HTTP MCP servers. A held",
+    "  call that sits silent while a human decides will be killed at 60s unless one",
+    "  of two things is true:",
+    "    (a) 'timeout' below is set >= 60000 (it raises the first-byte deadline), and/or",
+    "    (b) Vard flushes the SSE response head immediately and emits a progress",
+    "        notification every ~5s. It does (b) - see the hold transport in handler.lua.",
+    "  Once a byte is flushed, the 5-minute IDLE timer applies instead",
+    "  (CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT); progress notifications reset idle but NOT",
+    "  wall-clock. Calls over 2 minutes move to the background. Hence the plugin caps",
+    "  a hold at 300s and then returns isError:true 'approval timed out'.",
+    "  600000 = 10 minutes, comfortably past the 300s cap.",
+    "",
+    "MCP_TOOL_TIMEOUT is the env-var equivalent if you cannot edit this file."
+  ],
+  "mcpServers": {
+    "vard": {
+      "type": "http",
+      "url": "http://localhost:8000/mcp",
+      "headers": {
+        "apikey": "demo-agent-key"
+      },
+      "timeout": 600000
+    },
+    "vard-direct-upstream-DO-NOT-USE-IN-DEMO": {
+      "//": "Bypasses the gateway. Only for proving the mock works standalone.",
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "timeout": 60000
+    }
+  }
+}

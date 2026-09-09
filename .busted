@@ -1,0 +1,26 @@
+-- Copyright 2026 the Vard authors. Licensed under the Apache License 2.0.
+--
+-- busted configuration.
+--
+-- Preferred runner is Pongo, which executes busted inside a real Kong image so
+-- ngx.re (PCRE) and cjson are the production implementations:
+--
+--     KONG_VERSION=3.15.0.5 pongo run ./spec
+--
+-- The policy spec also degrades to a bare `busted` run (it shims a minimal
+-- ngx.re for the anchored-alternation subset it uses):
+--
+--     busted
+
+return {
+  _all = {
+    ["lpath"] = "./?.lua;./?/init.lua;",
+  },
+  default = {
+    verbose = true,
+    coverage = false,
+    output = "gtest",
+    ROOT = { "./spec" },
+    pattern = "_spec",
+  },
+}

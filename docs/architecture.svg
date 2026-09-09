@@ -1,0 +1,268 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Vard estate figure.
+
+  The same drawing as the live dashboard's request path map, with plurality
+  added: many agents on the left, many tool servers and the model providers on
+  the right, one gateway in the middle, Vard at the one point every call
+  crosses. Geometry follows private/DESIGN-LANGUAGE.md: chips 92 by 56 with a
+  6 unit radius, lane rows 100 units apart, data edges solid at 1.5, control
+  edges dashed 5 7, one glow and it belongs to Vard.
+
+  The light and dark files are byte identical outside the PALETTE block below.
+  The light file is generated from this one by swapping that block.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+     viewBox="0 -20 1340 580" width="1340" height="580"
+     preserveAspectRatio="xMidYMid meet" role="img"
+     aria-labelledby="figTitle figDesc">
+  <title id="figTitle">Agents fan into Kong, Vard decides, tool servers and models fan out</title>
+  <desc id="figDesc">Agents on the left each hold one Kong key. Their tool calls converge on Kong Gateway 3.15. Inside Kong the Agent Gateway lane runs key-auth, acl, vard and ai-mcp-proxy; the AI Gateway lane runs key-auth, acl, vard as an observer and Kong AI Gateway 2.0. The same agents send their model calls down into the AI Gateway lane. MCP tool servers fan out from the tool lane and the model providers sit below them. A human approver hangs above the deciding vard chip on a dashed control edge and Konnect hangs below the Kong box on another.</desc>
+
+  <style>
+/* PALETTE:BEGIN  light theme, dashboard tokens as literal colours */
+svg{
+  --ground:#f6f7f9;
+  --text:#131922; --muted:#48525f; --dim:#5d6875;
+  --accent:#1155cb; --hold:#9a5a00; --allow:#0d7d44; --model:#6b46c1;
+  --lime:#6f8b00;
+  --edge:#9aa3ae;
+  --node-fill:#ffffff; --node-stroke:#cbd3dd;
+  --chip-fill:#f5f7fa; --chip-stroke:#cbd3dd; --core-fill:#e9eff8;
+  --kong-fill:#f0f3f7; --kong-stroke:#c2cad4;
+  --glow-op:.30;
+}
+/* PALETTE:END */
+
+/* Two stacks, declared once. Every family falls back to the system face,
+   so the drawing survives a machine with neither Inter nor JetBrains Mono. */
+text{
+  font-family:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+  font-size:11px; fill:var(--muted);
+}
+.m{font-family:"JetBrains Mono",ui-monospace,"SF Mono","Cascadia Mono",Consolas,"Liberation Mono",monospace}
+
+/* boxes */
+.node{fill:var(--node-fill); stroke:var(--node-stroke); stroke-width:1}
+.kong{fill:var(--kong-fill); stroke:var(--kong-stroke); stroke-width:1}
+.chip{fill:var(--chip-fill); stroke:var(--chip-stroke); stroke-width:1}
+.chip.core{fill:var(--core-fill); stroke:var(--accent)}
+.glowring{fill:none; stroke:var(--accent); stroke-width:3; opacity:var(--glow-op)}
+
+/* edges. Colour is the dashboard's: grey in, allow green out of Vard,
+   model purple on the LLM lane, hold amber and accent blue on the two
+   control paths. */
+.edge{fill:none; stroke:var(--edge); stroke-width:1.5}
+.edge.allow{stroke:var(--allow)}
+.edge.model{stroke:var(--model)}
+.ctrl{fill:none; stroke-width:1.5; stroke-dasharray:5 7}
+.ctrl.hold{stroke:var(--hold)}
+.ctrl.konnect{stroke:var(--accent)}
+
+/* type roles */
+.kt{font-size:15px; font-weight:500; fill:var(--muted)}
+.lime{fill:var(--lime)}
+.lane{font-size:11px; font-weight:500; fill:var(--muted)}
+.nname{font-size:14px; font-weight:500; fill:var(--text)}
+.nid{font-size:12px; fill:var(--text)}
+.nsub{font-size:11px; fill:var(--muted)}
+.nmono{font-size:10px; fill:var(--dim)}
+.cname{font-size:10px; fill:var(--muted)}
+.cname.core{fill:var(--text)}
+.cpri{font-size:10px; fill:var(--dim)}
+.cpri.core{fill:var(--muted)}
+.csub{font-size:8px; fill:var(--muted)}
+.elbl{font-size:10px; fill:var(--dim)}
+.vsub{font-size:10px; fill:var(--muted)}
+.cap{font-size:11px; fill:var(--dim)}
+.footcap{font-size:12px; fill:var(--muted)}
+
+/* "and so on": the fourth agent, and every tool server the demo does not run */
+.faded{opacity:.45}
+  </style>
+
+  <defs>
+    <!-- One blur drives the only glow in the drawing, and it is Vard's. -->
+    <filter id="pc-glow" x="-70%" y="-70%" width="240%" height="240%">
+      <feGaussianBlur stdDeviation="5"/>
+    </filter>
+
+    <!-- Shapes. Every box and chip in the figure is one of these, placed by
+         a use element, so geometry lives in exactly one place. -->
+    <rect id="r-chip"  width="92"  height="56"  rx="6"/>
+    <rect id="r-agent" width="180" height="48"  rx="10"/>
+    <rect id="r-srv"   width="260" height="54"  rx="10"/>
+    <rect id="r-wide"  width="260" height="76"  rx="10"/>
+    <rect id="r-human" width="240" height="62"  rx="10"/>
+    <rect id="r-kong"  width="470" height="280" rx="10"/>
+
+    <!-- Arrowheads. A marker cannot portably inherit the stroke of the path
+         that references it, so there is one head per edge colour. -->
+    <marker id="arw-edge" viewBox="0 0 8 8" refX="7.4" refY="4" markerWidth="7.5" markerHeight="7.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0.4,0.7 L7.4,4 L0.4,7.3 Z" fill="var(--edge)"/></marker>
+    <marker id="arw-allow" viewBox="0 0 8 8" refX="7.4" refY="4" markerWidth="7.5" markerHeight="7.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0.4,0.7 L7.4,4 L0.4,7.3 Z" fill="var(--allow)"/></marker>
+    <marker id="arw-model" viewBox="0 0 8 8" refX="7.4" refY="4" markerWidth="7.5" markerHeight="7.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0.4,0.7 L7.4,4 L0.4,7.3 Z" fill="var(--model)"/></marker>
+    <marker id="arw-hold" viewBox="0 0 8 8" refX="7.4" refY="4" markerWidth="7.5" markerHeight="7.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0.4,0.7 L7.4,4 L0.4,7.3 Z" fill="var(--hold)"/></marker>
+    <marker id="arw-accent" viewBox="0 0 8 8" refX="7.4" refY="4" markerWidth="7.5" markerHeight="7.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0.4,0.7 L7.4,4 L0.4,7.3 Z" fill="var(--accent)"/></marker>
+  </defs>
+
+  <rect x="0" y="-20" width="1340" height="580" fill="var(--ground)"/>
+
+  <!-- ===== edges, drawn first so every box sits on top of them ==========
+       The tool lane is the horizontal centre line y=218 and the model lane
+       is y=318, one lane below, exactly as the dashboard stacks them. -->
+  <g id="edges">
+    <!-- Agents converge on a single bus at x=310 and enter Kong as one line.
+         Four sources, one gateway, which is the sentence the figure exists
+         to make. -->
+    <path class="edge" d="M220,79 H300 Q310,79 310,89"/>
+    <path class="edge" d="M220,141 H300 Q310,141 310,151"/>
+    <path class="edge" d="M220,203 H300 Q310,203 310,213"/>
+    <path class="edge" d="M310,89 V255"/>
+    <path class="edge" d="M310,218 H688"/>
+    <!-- The trunk vanishes under the pipeline chips, so its arrowhead rides
+         a short stub that lands on the Kong box border, which is where the
+         request actually enters Kong. -->
+    <path class="edge" d="M366,218 H400" marker-end="url(#arw-edge)"/>
+
+    <!-- The same agents, second route. It leaves the stack by its bottom
+         face, so "two routes" reads without prose. -->
+    <path class="edge model" d="M130,289 V308 Q130,318 140,318 H688"/>
+    <path class="edge model" d="M366,318 H400" marker-end="url(#arw-model)"/>
+
+    <!-- Out of Vard, allowed only, fanning to every tool server. -->
+    <path class="edge allow" d="M688,218 H975"/>
+    <path class="edge allow" d="M975,218 V126 Q975,116 985,116 H1035" marker-end="url(#arw-allow)"/>
+
+    <!-- Out of the observer to the providers. Kong holds the keys. -->
+    <path class="edge model" d="M688,318 H935 Q945,318 945,328 V424 Q945,434 955,434 H1035" marker-end="url(#arw-model)"/>
+
+    <!-- Control paths, both short and straight so the attachment reads. -->
+    <path class="ctrl hold" d="M688,190 V60" marker-end="url(#arw-hold)"/>
+    <path class="ctrl konnect" d="M635,380 V424" marker-end="url(#arw-accent)"/>
+
+    <text class="elbl m" x="350" y="208" text-anchor="middle">tools/call</text>
+    <text class="elbl m" x="910" y="208" text-anchor="middle">allowed only</text>
+    <text class="elbl m" x="330" y="308" text-anchor="middle">LLM calls</text>
+    <text class="elbl m" x="910" y="308" text-anchor="middle">completions</text>
+  </g>
+
+  <!-- ===== left column: the agents ===================================== -->
+  <g id="agents">
+    <use class="node" xlink:href="#r-agent" href="#r-agent" x="40" y="55"/>
+    <text class="nname" x="130" y="76" text-anchor="middle">deploy assistant</text>
+    <text class="nmono m" x="130" y="92" text-anchor="middle">one Kong key each</text>
+
+    <use class="node" xlink:href="#r-agent" href="#r-agent" x="40" y="117"/>
+    <text class="nname" x="130" y="138" text-anchor="middle">billing agent</text>
+    <text class="nmono m" x="130" y="154" text-anchor="middle">one Kong key each</text>
+
+    <use class="node" xlink:href="#r-agent" href="#r-agent" x="40" y="179"/>
+    <text class="nname" x="130" y="200" text-anchor="middle">sre agent</text>
+    <text class="nmono m" x="130" y="216" text-anchor="middle">one Kong key each</text>
+
+    <!-- and so on -->
+    <g class="faded">
+      <path class="edge" d="M220,265 H300 Q310,265 310,255"/>
+      <use class="node" xlink:href="#r-agent" href="#r-agent" x="40" y="241"/>
+      <text class="nname" x="130" y="270" text-anchor="middle">…</text>
+    </g>
+  </g>
+
+  <!-- ===== centre: Kong ================================================ -->
+  <g id="kong">
+    <use class="kong" xlink:href="#r-kong" href="#r-kong" x="400" y="100"/>
+    <!-- The brand lime appears exactly once in this file, here. -->
+    <text class="kt" x="430" y="126"><tspan class="lime">Kong</tspan> Gateway 3.15</text>
+    <text class="nmono m" x="430" y="144">Konnect hybrid data plane</text>
+    <text class="lane" x="430" y="176">Agent Gateway (MCP)</text>
+    <text class="lane" x="430" y="276">AI Gateway (LLM)</text>
+
+    <!-- Agent Gateway lane, chips at y=190 -->
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="430" y="190"/>
+    <text class="cname m" x="476" y="210" text-anchor="middle">key-auth</text>
+    <text class="cpri m" x="476" y="223" text-anchor="middle">1250</text>
+
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="536" y="190"/>
+    <text class="cname m" x="582" y="210" text-anchor="middle">acl</text>
+    <text class="cpri m" x="582" y="223" text-anchor="middle">950</text>
+
+    <use class="glowring" xlink:href="#r-chip" href="#r-chip" x="642" y="190" filter="url(#pc-glow)"/>
+    <use class="chip core" xlink:href="#r-chip" href="#r-chip" x="642" y="190"/>
+    <text class="cname core m" x="688" y="210" text-anchor="middle">vard</text>
+    <text class="cpri core m" x="688" y="223" text-anchor="middle">825</text>
+    <text class="csub m" x="688" y="236" text-anchor="middle">decides</text>
+
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="748" y="190"/>
+    <text class="cname m" x="794" y="210" text-anchor="middle">ai-mcp-proxy</text>
+    <text class="cpri m" x="794" y="223" text-anchor="middle">820</text>
+
+    <!-- What the deciding chip actually reads, once, under the chip. -->
+    <text class="vsub m" x="688" y="262" text-anchor="middle">arguments · hold · MCP-correct deny · manifest</text>
+
+    <!-- AI Gateway lane, chips at y=290 -->
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="430" y="290"/>
+    <text class="cname m" x="476" y="310" text-anchor="middle">key-auth</text>
+    <text class="cpri m" x="476" y="323" text-anchor="middle">1250</text>
+
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="536" y="290"/>
+    <text class="cname m" x="582" y="310" text-anchor="middle">acl</text>
+    <text class="cpri m" x="582" y="323" text-anchor="middle">950</text>
+
+    <use class="glowring" xlink:href="#r-chip" href="#r-chip" x="642" y="290" filter="url(#pc-glow)"/>
+    <use class="chip core" xlink:href="#r-chip" href="#r-chip" x="642" y="290"/>
+    <text class="cname core m" x="688" y="310" text-anchor="middle">vard</text>
+    <text class="cpri core m" x="688" y="323" text-anchor="middle">825</text>
+    <text class="csub m" x="688" y="336" text-anchor="middle">observes</text>
+
+    <use class="chip" xlink:href="#r-chip" href="#r-chip" x="748" y="290"/>
+    <text class="cname m" x="794" y="310" text-anchor="middle">AI Gateway</text>
+    <text class="cpri m" x="794" y="323" text-anchor="middle">2.0</text>
+  </g>
+
+  <!-- ===== right column, top: the tool servers ========================= -->
+  <g id="servers">
+    <use class="node" xlink:href="#r-srv" href="#r-srv" x="1035" y="89"/>
+    <text class="nid m" x="1165" y="111" text-anchor="middle">deploy-mcp</text>
+    <text class="nsub" x="1165" y="129" text-anchor="middle">5 tools, manifest pinned</text>
+
+    <g class="faded">
+      <path class="edge allow" d="M975,218 V194 Q975,184 985,184 H1035" marker-end="url(#arw-allow)"/>
+      <use class="node" xlink:href="#r-srv" href="#r-srv" x="1035" y="157"/>
+      <text class="nid m" x="1165" y="188" text-anchor="middle">billing-mcp</text>
+
+      <path class="edge allow" d="M975,218 V242 Q975,252 985,252 H1035" marker-end="url(#arw-allow)"/>
+      <use class="node" xlink:href="#r-srv" href="#r-srv" x="1035" y="225"/>
+      <text class="nid m" x="1165" y="256" text-anchor="middle">hr-mcp</text>
+
+      <path class="edge allow" d="M975,218 V310 Q975,320 985,320 H1035" marker-end="url(#arw-allow)"/>
+      <use class="node" xlink:href="#r-srv" href="#r-srv" x="1035" y="293"/>
+      <text class="nname" x="1165" y="325" text-anchor="middle">…</text>
+    </g>
+
+    <text class="cap" x="1165" y="368" text-anchor="middle">in the demo: this one</text>
+  </g>
+
+  <!-- ===== right column, bottom: the models ============================ -->
+  <g id="models">
+    <use class="node" xlink:href="#r-wide" href="#r-wide" x="1035" y="396"/>
+    <text class="nname" x="1165" y="422" text-anchor="middle">Model providers</text>
+    <text class="nmono m" x="1165" y="441" text-anchor="middle">Claude · Gemini · GPT</text>
+    <text class="nsub" x="1165" y="458" text-anchor="middle">keys held by Kong AI Gateway 2.0</text>
+  </g>
+
+  <!-- ===== the person above, the control plane below =================== -->
+  <g id="human">
+    <use class="node" xlink:href="#r-human" href="#r-human" x="568" y="-2"/>
+    <text class="nname" x="688" y="22" text-anchor="middle">Human approver</text>
+    <text class="nsub" x="688" y="41" text-anchor="middle">approves or denies a held call</text>
+  </g>
+
+  <g id="konnect">
+    <use class="node" xlink:href="#r-wide" href="#r-wide" x="505" y="424"/>
+    <text class="nname" x="635" y="450" text-anchor="middle">Konnect</text>
+    <text class="nsub" x="635" y="469" text-anchor="middle">control plane</text>
+    <text class="nmono m" x="635" y="485" text-anchor="middle">config down · telemetry up · audit</text>
+  </g>
+
+  <text class="footcap" x="670" y="538" text-anchor="middle">In the demo: one agent, one MCP server, three models. Same shape.</text>
+</svg>

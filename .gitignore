@@ -1,0 +1,78 @@
+# --- secrets -------------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# Konnect data-plane mTLS keypairs and anything else that proves identity: certs/ holds the
+# Gateway data plane's pair, certs/ai/ the AI Gateway 2.0 data plane's.
+certs/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+# The Enterprise licence blob, if you ever keep it as a file rather than an env var.
+license.json
+kong-license*
+
+# --- Lua / LuaRocks ------------------------------------------------------------------------------
+*.rock
+*.src.rock
+.luarocks/
+lua_modules/
+luacov.stats.out
+luacov.report.out
+
+# Kong working directories, and the pongo cache if you run it from your own clone.
+.pongo/
+servroot/
+servroot*/
+nginx.conf
+nginx-kong.conf
+
+# --- Node ----------------------------------------------------------------------------------------
+node_modules/
+mock-deploy-mcp/dist/
+npm-debug.log*
+yarn-error.log*
+.pnpm-store/
+
+# --- Python --------------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# --- generated / scratch -------------------------------------------------------------------------
+# `make demo` and `make before-after` rewrite the ledgers; the numbers are quoted in the README.
+bench/results*.csv
+spike-out/
+*.log
+.DS_Store
+Thumbs.db
+
+# decK dumps: keep the three curated files in deck/, ignore ad-hoc exports.
+kong-dump*.yaml
+deck-dump*.yaml
+
+# --- media ---------------------------------------------------------------------------------------
+# Keep the repository small and cloneable: nothing over ~2MB in git. Screenshots are kilobytes and
+# belong in the documentation; screen recordings do not, so link them.
+*.mp4
+*.mov
+*.avi
+*.mkv
+*.webm
+*.zip
+*.tar.gz
+
+# Live transcripts are generated on every make agent run; only the two referenced runs are tracked.
+agent/transcripts/live-*.jsonl
+
+# Rendered from the tracked declarative/*.yaml.tmpl by scripts/render-config.py (make render,
+# make up-free, make up-local); the rendered file carries whatever is in .env, so it is never
+# committed. The .tmpl files are the ones that stay tracked.
+declarative/kong.yaml
+declarative/kong-free.yaml
+bench/ledger.txt

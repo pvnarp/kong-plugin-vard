@@ -1,0 +1,105 @@
+# Vard CI. Five jobs, all of them things a contributor can run locally with one make
+# target, so a red build never needs a maintainer to explain what it was checking.
+#
+# Everything Lua runs inside the pinned Kong Gateway image, exactly as the Makefile does
+# it, because the plugin is written against that image's OpenResty and its bundled rocks.
+# There is no local Lua toolchain to install and nothing to keep in sync with the runner.
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  KONG_IMAGE: kong/kong-gateway:3.15.0.5
+  # Byte-identical to the Makefile's DECK_IMAGE. `1.66` is a floating minor tag: CI would
+  # drift out from under the Makefile on the next patch without anyone deciding it should.
+  DECK_IMAGE: kong/deck:v1.66.0
+
+jobs:
+  lint:
+    name: lint (luacheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - name: luacheck kong and spec
+        run: make lint
+
+  test:
+    name: test (busted)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      # The suite replays the 24 pinned calls of bench/transcript.jsonl through the real
+      # matcher with no gateway in the path, so a moved ledger fails here first.
+      # The recipe installs busted into a cached rocks tree on a cold runner.
+      - name: busted spec
+        run: make test
+
+  config:
+    name: config (deck, kong config parse)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+
+      # declarative/*.yaml are rendered from declarative/*.yaml.tmpl. CONFIG_EXAMPLE=1
+      # fills the placeholders with the example values rather than generated credentials,
+      # so the parse below is reproducible and no secret is ever needed here.
+      - name: Render the declarative profiles
+        run: make render CONFIG_EXAMPLE=1
+
+      # decK resolves every ${{ env "DECK_*" }} at parse time and errors on an unset one
+      # rather than defaulting it, so these files cannot be validated without the whole
+      # set in the container's environment. --env-file takes them from .env.example,
+      # whose values are all placeholders: no credential is needed or read here.
+      - name: deck file validate
+        run: |
+          for f in deck/*.yaml; do
+            echo "== $f"
+            docker run --rm --env-file .env.example \
+              -v "$PWD:/app" -w /app "$DECK_IMAGE" file validate "$f"
+          done
+
+      # kong config parse loads the real vard schema, so it catches a bad rule, an unknown
+      # operator or a typo in config.rules before anything boots.
+      - name: kong config parse
+        run: |
+          for f in kong.yaml kong-free.yaml; do
+            echo "== declarative/$f"
+            docker run --rm \
+              -v "$PWD/declarative:/d:ro" -v "$PWD/kong:/opt/vard/kong:ro" \
+              -e KONG_DATABASE=off -e KONG_PLUGINS=bundled,vard \
+              -e KONG_LUA_PACKAGE_PATH="/opt/vard/?.lua;;" \
+              -e KONG_NGINX_HTTP_LUA_SHARED_DICT="vard 16m" \
+              "$KONG_IMAGE" kong config parse "/d/$f"
+          done
+
+  scripts:
+    name: scripts (sh, python)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.11"
+      - name: bash -n
+        run: bash -n scripts/*.sh
+      - name: py_compile
+        run: python -m py_compile $(git ls-files '*.py')
+
+  links:
+    name: links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.2.2
+      - uses: actions/setup-python@v5.3.0
+        with:
+          python-version: "3.11"
+      # Relative Markdown links and in-file anchors only. Absolute URLs are skipped:
+      # this answers "does the file this points at exist in the tree", nothing more.
+      - name: Resolve every relative link
+        run: python scripts/check-links.py

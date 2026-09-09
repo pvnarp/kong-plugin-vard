@@ -1,0 +1,25 @@
+{
+  "name": "mock-deploy-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Offline stand-in for a deploy platform MCP server: coarse verbs (deploy_execute/list/get/delete) over Streamable HTTP, MCP 2025-06-18.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "sync-fixture": "node scripts/sync-fixture.mjs",
+    "check-fixture": "node scripts/sync-fixture.mjs --check",
+    "prebuild": "node scripts/sync-fixture.mjs --if-present",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js",
+    "dev": "npm run build && node dist/server.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.14.0",
+    "typescript": "^5.6.0"
+  }
+}

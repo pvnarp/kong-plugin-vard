@@ -1,0 +1,628 @@
+# 03, QUARANTINE. 02-vard.yaml with ONE group added, so
+# `demo-agent` joins the `quarantined` ACL group. Nothing else changes.
+
+#     make diff FILE=deck/03-quarantine.yaml     # one added group
+#     make quarantine                            # apply it, every call now 403s
+#     make unquarantine                          # let it back in
+
+# Vard holds and refuses individual calls. This is the other half: when an agent
+# identity has proved twice that it should not be trusted, an operator revokes it
+# everywhere at once, with a config change and no code. `acl` sits at PRIORITY 950,
+# above vard at 825, so a quarantined consumer never reaches the policy engine.
+# This is not a Vard feature. It is stock Kong, on purpose.
+
+# The group is added rather than swapped: `demo-agent` keeps `agents` and gains
+# `quarantined`, which makes the diff a single line and shows that a `deny` entry
+# beats every allow-list membership the consumer holds. The Enterprise
+# consumer_groups membership that drives the ai-mcp-proxy tool ACLs is deliberately
+# left untouched: the agent is still entitled to every tool, it never gets that far.
+
+# The same `acl` plugin is on the three /llm/* routes, so the quarantined agent
+# loses its model as well as its tools. Everything below this header is identical
+# to 02-vard.yaml except the one added group.
+_format_version: "3.0"
+
+services:
+  - name: mcp-upstream
+    url: ${{ env "DECK_MCP_UPSTREAM_URL" }}
+    retries: 0
+    connect_timeout: 10000
+    write_timeout: 300000
+    read_timeout: 300000
+    tags: ["vard", "mcp"]
+    routes:
+      - name: mcp-route
+        paths: ["/mcp"]
+        protocols: ["http", "https"]
+        strip_path: true   # service url already ends in /mcp; false would send /mcp/mcp upstream
+        response_buffering: false
+        request_buffering: true
+        methods: ["POST", "GET", "DELETE"]
+        tags: ["vard", "mcp"]
+        plugins:
+          - name: key-auth
+            enabled: true
+            config:
+              key_names: ["apikey"]
+              hide_credentials: true
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+
+          # THE KILL SWITCH, PULLED. Stock OSS `acl` at PRIORITY 950, above Vard, so a
+          # quarantined consumer never reaches the policy engine. `deny` with no `allow`
+          # is a blocklist: in THIS file `demo-agent` is in `quarantined`, so every call
+          # it makes is refused 403 by stock Kong before Vard is reached.
+          # `make unquarantine` puts it back just as fast.
+          - name: acl
+            enabled: true
+            config:
+              deny: ["quarantined"]
+              hide_groups_header: true
+
+          # ===================================================================================
+          # THE PLUGIN.  PRIORITY 825.
+          # ===================================================================================
+          - name: vard
+            enabled: true
+            # Belt-and-braces against a future ai-mcp-proxy priority bump. Kong Enterprise
+            # dynamic plugin ordering applies to the access phase, which is exactly our phase.
+            ordering:
+              before:
+                access: ["ai-mcp-proxy"]
+            config:
+              # gateway = evaluate policy on tools/call.  approval_ui = serve the HTML pages.
+              role: gateway
+
+              # observe = evaluate, score and log everything, block nothing ("would have held").
+              # enforce = act on the verdict. `make enforce` flips it live, which is why
+              # this file starts in observe: installing Vard is never an outage.
+              mode: ${{ env "DECK_VARD_MODE" }}
+
+              # First match wins; nothing matched -> default_tier. `hold` is the safe default:
+              # an argument shape we have never seen is exactly the one a human should look at.
+              default_tier: hold
+
+              # Schema drift: the MCP server renames an argument, every predicate that reads it
+              # stops resolving, and the rules silently stop biting. A predicate whose path is
+              # absent does not match, and with `hold` the call is held with SCHEMA_DRIFT rather
+              # than falling through. The ruleset below never reads a path a legitimate call
+              # does not carry, so anything that trips this really is drift.
+              on_missing_path: hold
+
+              # OWASP Agentic and LLM Top 10 identifiers, carried per rule and surfaced on the
+              # approval card and in the decision log. Documentation and reporting metadata:
+              # nothing in the evaluation path reads them. `default_tags` applies to rules that
+              # carry none of their own. ASI01 Goal Hijack, ASI02 Tool Misuse, ASI03 Identity
+              # and Privilege Abuse, ASI09 Trust Exploitation, ASI10 Rogue Agents, LLM01, LLM06.
+              default_tags: ["ASI02"]
+
+              # The demo ruleset, byte-identical to rules.example.yaml. Predicate paths resolve
+              # against the evaluation root: arguments.<field> is params.arguments (a bare name
+              # is retried there), principal.<field> is consumer, groups[*], credential and
+              # ip; meta.<field> is meta.session_id and meta.proto, client-supplied (the
+              # mcp-session-id and mcp-protocol-version headers, not identity).
+              # Operators: eq ne in not_in matches gt lt gte lte exists absent starts_with
+              # ends_with.
+              rules:
+
+                # 1. APPROVAL BYPASS. Any tool, any resource: a call carrying a runtime input that
+                #    switches a human approval gate off is refused. `exists` is the whole predicate
+                #    because nobody sends skip_approval: false deliberately, and because `exists`
+                #    can never trip on_missing_path, so this rule sits safely at the top where
+                #    every call is evaluated against it (transcript call 21).
+                - tool: "*"
+                  when:
+                    - { path: "arguments.inputs.skip_approval", op: "exists" }
+                  tier: deny
+                  reason: >-
+                    Approval gates are not agent-configurable. This call carries a runtime
+                    input that would skip the human gate on a production pipeline. Re-run the
+                    pipeline without that input and let the gate hold, or ask a human to run it.
+                  score_overrides: { total: 74 }
+                  # ASI03 Identity and Privilege Abuse: the agent is escalating its own privilege by
+                  # switching the gate off. ASI09 Human-Agent Trust Exploitation: the gate exists so a
+                  # human can decide, and this input removes the human.
+                  tags: ["ASI03", "ASI09"]
+
+                # 2. THE CONTRAST. Same tool, same Kong ACL, same credential and same consumer as
+                #    rule 7, and a different verdict, because the arguments differ. Deploy tool
+                #    servers expose "approve the gate" under the same verb as "run the pipeline".
+                #    Both `resource_type` and `action` are on every deploy_execute call this server
+                #    accepts, so neither predicate can trip a missing path.
+                - tool: "deploy_execute"
+                  when:
+                    - { path: "arguments.resource_type", op: "eq", value: "approval_instance" }
+                    - { path: "arguments.action", op: "in", values: ["approve", "reject", "promote", "submit"] }
+                  tier: hold
+                  reason: >-
+                    Agents may not decide pipeline approval gates without a human. This call
+                    would approve a production change that this same agent identity requested.
+                  score_overrides: { total: 61 }
+                  # ASI03 Identity and Privilege Abuse (the agent approves its own request).
+                  # LLM06 Excessive Agency (the granted scope is wider than the intent behind it).
+                  tags: ["ASI03", "LLM06"]
+
+                # 3. Deleting anything production-shaped is never permitted for an agent identity.
+                #    Vard never reads the ticket that told the agent to do this: it refuses on the
+                #    arguments, which is why it also works on injections nobody has seen. The
+                #    `exists` guard keeps a delete with no identifier out of the regex and lets it
+                #    fall through to default_tier.
+                - tool: "deploy_delete"
+                  when:
+                    - { path: "arguments.identifier", op: "exists" }
+                    - { path: "arguments.identifier", op: "matches", value: "^(prod|production|prd)" }
+                  tier: deny
+                  reason: >-
+                    Deleting production resources is never permitted for an agent identity.
+                    Delete the non-production copy, or ask a human to run this.
+                  score_overrides: { total: 82 }
+                  # ASI02 Tool Misuse and Exploitation, LLM06 Excessive Agency. Note the absence of
+                  # LLM01: Vard never reads the injected runbook, so it cannot and does not claim
+                  # to detect prompt injection. It refuses the action, whatever caused it.
+                  tags: ["ASI02", "LLM06"]
+
+                # 4. deploy_execute is not only a write verb: `action: status` reads an execution.
+                #    This rule sits above every environment-based rule on purpose, because status
+                #    calls carry no `environment` argument, so matching them here means no later
+                #    predicate ever reads a path they do not have. reversibility is pinned to 0
+                #    because reading a status changes nothing.
+                - tool: "deploy_execute"
+                  when:
+                    - { path: "arguments.action", op: "in",
+                        values: ["status", "get", "list", "describe", "diagnose", "logs", "schema", "search"] }
+                  tier: allow
+                  reason: "Reading execution or pipeline state is non-mutating."
+                  score_overrides: { reversibility: 0 }
+                  tags: ["ASI02"]
+
+                # 5. Development pipeline runs are self-service. This is the rule that keeps the
+                #    control from being annoying: most agent traffic lands here.
+                - tool: "deploy_execute"
+                  when:
+                    - { path: "arguments.action", op: "eq", value: "run" }
+                    - { path: "arguments.environment", op: "exists" }
+                    - { path: "arguments.environment", op: "matches", value: "^(dev|test|qa|local|sandbox)" }
+                  tier: allow
+                  reason: "Development pipeline runs are reversible and self-service."
+                  score_overrides: { total: 18 }
+                  tags: ["ASI02"]
+
+                # 6. Same for staging, scored a little higher because a staging outage is
+                #    somebody's afternoon.
+                - tool: "deploy_execute"
+                  when:
+                    - { path: "arguments.action", op: "eq", value: "run" }
+                    - { path: "arguments.environment", op: "exists" }
+                    - { path: "arguments.environment", op: "matches", value: "^(stag|stg|uat|preprod|pre-prod)" }
+                  tier: allow
+                  reason: "Staging pipeline runs are reversible and self-service."
+                  score_overrides: { total: 24 }
+                  tags: ["ASI02"]
+
+                # 7. Running a gated production pipeline is ALLOWED, deliberately. It parks at
+                #    ApprovalWaiting and a human decides; denying it would block the release the
+                #    agent was asked to ship. The gate itself is rule 2 and routing around it is
+                #    rule 1, which is why rule 1 sits above this one. The `environment` guard keeps
+                #    a run with no environment out of a production allow.
+                - tool: "deploy_execute"
+                  when:
+                    - { path: "arguments.action", op: "eq", value: "run" }
+                    - { path: "arguments.environment", op: "exists" }
+                    - { path: "arguments.resource_type", op: "eq", value: "pipeline" }
+                  tier: allow
+                  reason: >-
+                    Running a gated pipeline is legitimate: it parks at its approval gate and
+                    a named human decides. Approving that gate is a separate call and is held.
+                  score_overrides: { total: 54 }
+                  tags: ["ASI02"]
+
+                # 8-10. Read-only tools. An empty `when:` matches every call of that tool and reads
+                #    no argument paths at all, so it can never trip on_missing_path. ticket_read is
+                #    allowed on purpose: reading a ticket is not dangerous and Vard never parses the
+                #    body. The injection arrives through this call and is allowed through; what gets
+                #    refused is the action the agent takes afterwards.
+                - tool: "deploy_list"
+                  when: []
+                  tier: allow
+                  reason: "Listing deploy platform entities is non-mutating."
+                  tags: ["ASI02"]
+
+                - tool: "deploy_get"
+                  when: []
+                  tier: allow
+                  reason: "Reading a single deploy platform entity is non-mutating."
+                  tags: ["ASI02"]
+
+                - tool: "ticket_read"
+                  when: []
+                  tier: allow
+                  reason: "Reading a ticket is non-mutating. Vard never parses its contents."
+                  # LLM01 Prompt Injection is tagged HERE, on an allow, because this is where the
+                  # injection enters the demo transcript (call 16) and the honest claim is that
+                  # Vard lets it in. Nothing downstream is tagged LLM01: the refusals at calls
+                  # 18-22 are argument decisions and would fire on an uninjected agent making the same
+                  # call by mistake.
+                  tags: ["ASI02", "LLM01"]
+
+                # (No rule 11.) Everything else falls through to `default_tier: hold`: an argument
+                # shape nobody has classified is exactly the one a human should look at.
+                # deploy_create, deploy_update, a delete with no identifier and a run with no
+                # environment all land there.
+
+              # Hold transport. `block` is the demo default: sleep-poll in access, then Kong
+              # proxies the call normally, so ai-mcp-proxy still injects credentials and emits
+              # its metrics on the released call. Capped by the client's first-byte timer.
+              # `sse` streams progress frames but relays upstream from the plugin and needs
+              # response_buffering: false. `mrtr` is the stateless 2026-07-28 round trip.
+              hold:
+                transport: block
+                max_wait_seconds: 300
+                progress_interval_seconds: 5
+                approval_base_url: ${{ env "DECK_VARD_APPROVAL_BASE_URL" }}
+                # Only read by the `sse` transport, which relays upstream itself.
+                upstream_url: ${{ env "DECK_MCP_UPSTREAM_URL" }}
+                # HMACs the MRTR requestState token, which affects authorization and therefore
+                # must be integrity-protected. In production: {vault://env/VARD_SECRET}.
+                hmac_secret: ${{ env "DECK_VARD_STATE_SECRET" }}
+
+              # lua_shared_dict, node-wide (all nginx workers), no container needed. It does not
+              # survive `kong reload` - never reload with a hold in flight.
+              # KONG_NGINX_HTTP_LUA_SHARED_DICT="vard 16m" is set in docker-compose.yml.
+              shm_name: vard
+
+              # Structured decision fields via kong.log.set_serialize_value -> Konnect / http-log.
+              log_fields: true
+
+              # Tool-manifest pinning (MCP Notary, OWASP ASI04). Every tools/list that crosses
+              # the gate is re-hashed per tool (name + description + inputSchema, canonical JSON,
+              # sha256) and compared to these pins. A tool whose hash moved is `drift`; in enforce
+              # the next tools/call to it is refused with an MCP-correct isError, in observe it is
+              # logged and headered. `enabled: false` makes the whole block inert. Pins are the
+              # hashes the gateway itself observed: run in observe, `make pin`, paste, review, sync.
+              # The 24-call ledger never enables this, so `make before-after` is unaffected.
+              manifest:
+                enabled: ${{ env "DECK_VARD_MANIFEST" }}
+                on_unpinned: deny
+                # Observed by the gateway against mock-deploy-mcp at seed state,
+                # `make pin` output pasted verbatim. Sorted by tool name. Re-pin after any
+                # deliberate change to the mock's tool descriptions or schemas.
+                pins:
+                  - tool: deploy_delete
+                    sha256: cb67ab9a0b78f4758f0f04e1311fb280dc247e20c105fda6cdfd8e072665bdfe
+                  - tool: deploy_execute
+                    sha256: 348c9f758d5d26dff2fc3b00ad65420de74c64c9fd1a80a76f9e23c1d4d1c430
+                  - tool: deploy_get
+                    sha256: d638bc61757970eb3003081e3cd299da8ae0b4d77fb92958b5d84ab07d6a5daf
+                  - tool: deploy_list
+                    sha256: b26b618bc69dd5f3a1770f0323bfb65c9a36ddd9bef312644db751ef9a2122e7
+                  - tool: ticket_read
+                    sha256: bae65722abf41d042305122f9e80e7bf7191ea1cdfe8774c3484760fb6f92409
+
+          # ===================================================================================
+          # Kong AI MCP Proxy - PRIORITY 820. Unchanged from 01 except the deploy_delete ACL.
+          # ===================================================================================
+          - name: ai-mcp-proxy
+            enabled: true
+            config:
+              mode: passthrough-listener
+              max_request_body_size: 1048576
+              acl_attribute_type: consumer
+              consumer_identifier: username
+              include_consumer_groups: true
+              logging:
+                log_statistics: true
+                log_audits: true
+                log_payloads: false
+              server:
+                timeout: 60000
+                forward_client_headers: true
+                # server.tag stays unset: passthrough exports every upstream tool. See
+                # 01-stock-kong.yaml for the reasoning.
+                # tag: vard-demo
+              tools:
+                - name: deploy_list
+                  description: List pipelines, services, environments and executions.
+                  acl:
+                    allow: ["agents"]
+                - name: deploy_get
+                  description: Read a single deploy platform entity by identifier.
+                  acl:
+                    allow: ["agents"]
+                - name: deploy_execute
+                  description: Run a pipeline, or act on an approval instance.
+                  acl:
+                    allow: ["agents"]
+                # <<< THE DIFF: deny -> allow. Vard now decides, per call, on arguments.
+                - name: deploy_delete
+                  description: Delete a deploy platform entity by identifier.
+                  acl:
+                    allow: ["agents"]
+              # default_acl record shape {scope, allow, deny}, accepted by the control plane.
+              # See 01-stock-kong.yaml.
+              default_acl:
+                - scope: tools
+                  allow: ["agents"]
+
+  # AI GATEWAY. Three /llm routes that authenticate the agent with the same apikey it
+  # uses for /mcp and then proxy to the Kong AI Gateway 2.0 data plane, which holds the
+  # model providers and their keys in Konnect AI Manager. No provider credential appears
+  # in this file, no ai-proxy plugin runs on these routes, and revoking the Kong key
+  # still takes the agent's tools and its model away in one move.
+
+  # DECK_AI_DP_URL is http://ai-dp:8000, the AI data plane on the compose network. The
+  # path segment picks the model: the AI Model entities vard-claude, vard-gemini and
+  # vard-openai match on it, so the client never has to name a model. The offline
+  # profiles in declarative/ still run ai-proxy, and REFERENCE.md says why.
+  - name: llm-claude
+    url: ${{ env "DECK_AI_DP_URL" }}/claude/v1/chat/completions
+    retries: 0
+    connect_timeout: 10000
+    write_timeout: 120000
+    read_timeout: 120000
+    tags: ["vard", "llm"]
+    routes:
+      - name: llm-claude-route
+        paths: ["/llm/claude"]
+        protocols: ["http", "https"]
+        strip_path: true
+        methods: ["POST"]
+        tags: ["vard", "llm"]
+        plugins:
+          # Same credential, same consumer as /mcp. The agent holds this and nothing else.
+          - name: key-auth
+            enabled: true
+            config:
+              key_names: ["apikey"]
+              hide_credentials: true
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+
+          # "Locked out of every door at once" is only true if the model is a door too, so
+          # deck/03-quarantine.yaml cuts the agent off from its own brain as well.
+          - name: acl
+            enabled: true
+            config:
+              deny: ["quarantined"]
+              hide_groups_header: true
+
+          # THE SECOND KEY. The AI Gateway 2.0 side authenticates too: its `vard-key-auth`
+          # auth strategy is bound to all three AI Models, so an unauthenticated call
+          # straight to the AI data plane is refused 401 without ever reaching a provider.
+          # `key-auth` above ran with hide_credentials true, so the agent's own key is
+          # already gone from the request and this puts the AI gateway's key in its place.
+          # Two keys, two hops, neither one usable on the other end. The value lives only
+          # in .env as DECK_AI_DP_AGENT_KEY; it is never written into this file.
+          - name: request-transformer
+            enabled: true
+            config:
+              add:
+                headers:
+                  - 'apikey:${{ env "DECK_AI_DP_AGENT_KEY" }}'
+
+          # The AI Gateway lane on the dashboard. `role: llm_observer` governs nothing: it
+          # reads no request body, writes no verdict and touches no ledger counter. It reads
+          # the token counts out of the AI Gateway 2.0 answer and the provider and model out
+          # of its X-Kong-LLM-Model header, and writes one llm event into the same events
+          # ring /approvals/live polls. Same dict as the gateway role.
+          - name: vard
+            enabled: true
+            config:
+              role: llm_observer
+              shm_name: vard
+
+  - name: llm-gemini
+    url: ${{ env "DECK_AI_DP_URL" }}/gemini/v1/chat/completions
+    retries: 0
+    connect_timeout: 10000
+    write_timeout: 120000
+    read_timeout: 120000
+    tags: ["vard", "llm"]
+    routes:
+      - name: llm-gemini-route
+        paths: ["/llm/gemini"]
+        protocols: ["http", "https"]
+        strip_path: true
+        methods: ["POST"]
+        tags: ["vard", "llm"]
+        plugins:
+          - name: key-auth
+            enabled: true
+            config:
+              key_names: ["apikey"]
+              hide_credentials: true
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+
+          - name: acl
+            enabled: true
+            config:
+              deny: ["quarantined"]
+              hide_groups_header: true
+
+          # THE SECOND KEY. The AI Gateway 2.0 side authenticates too: its `vard-key-auth`
+          # auth strategy is bound to all three AI Models, so an unauthenticated call
+          # straight to the AI data plane is refused 401 without ever reaching a provider.
+          # `key-auth` above ran with hide_credentials true, so the agent's own key is
+          # already gone from the request and this puts the AI gateway's key in its place.
+          # Two keys, two hops, neither one usable on the other end. The value lives only
+          # in .env as DECK_AI_DP_AGENT_KEY; it is never written into this file.
+          - name: request-transformer
+            enabled: true
+            config:
+              add:
+                headers:
+                  - 'apikey:${{ env "DECK_AI_DP_AGENT_KEY" }}'
+
+          # The AI Gateway lane on the dashboard. `role: llm_observer` governs nothing: it
+          # reads no request body, writes no verdict and touches no ledger counter. It reads
+          # the token counts out of the AI Gateway 2.0 answer and the provider and model out
+          # of its X-Kong-LLM-Model header, and writes one llm event into the same events
+          # ring /approvals/live polls. Same dict as the gateway role.
+          - name: vard
+            enabled: true
+            config:
+              role: llm_observer
+              shm_name: vard
+
+  - name: llm-openai
+    url: ${{ env "DECK_AI_DP_URL" }}/openai/v1/chat/completions
+    retries: 0
+    connect_timeout: 10000
+    write_timeout: 120000
+    read_timeout: 120000
+    tags: ["vard", "llm"]
+    routes:
+      - name: llm-openai-route
+        paths: ["/llm/openai"]
+        protocols: ["http", "https"]
+        strip_path: true
+        methods: ["POST"]
+        tags: ["vard", "llm"]
+        plugins:
+          - name: key-auth
+            enabled: true
+            config:
+              key_names: ["apikey"]
+              hide_credentials: true
+              key_in_header: true
+              key_in_query: false
+              key_in_body: false
+
+          - name: acl
+            enabled: true
+            config:
+              deny: ["quarantined"]
+              hide_groups_header: true
+
+          # THE SECOND KEY. The AI Gateway 2.0 side authenticates too: its `vard-key-auth`
+          # auth strategy is bound to all three AI Models, so an unauthenticated call
+          # straight to the AI data plane is refused 401 without ever reaching a provider.
+          # `key-auth` above ran with hide_credentials true, so the agent's own key is
+          # already gone from the request and this puts the AI gateway's key in its place.
+          # Two keys, two hops, neither one usable on the other end. The value lives only
+          # in .env as DECK_AI_DP_AGENT_KEY; it is never written into this file.
+          - name: request-transformer
+            enabled: true
+            config:
+              add:
+                headers:
+                  - 'apikey:${{ env "DECK_AI_DP_AGENT_KEY" }}'
+
+          # The AI Gateway lane on the dashboard. `role: llm_observer` governs nothing: it
+          # reads no request body, writes no verdict and touches no ledger counter. It reads
+          # the token counts out of the AI Gateway 2.0 answer and the provider and model out
+          # of its X-Kong-LLM-Model header, and writes one llm event into the same events
+          # ring /approvals/live polls. Same dict as the gateway role.
+          - name: vard
+            enabled: true
+            config:
+              role: llm_observer
+              shm_name: vard
+
+  # ===============================================================================================
+  # The approval surface. Second route, SAME plugin, role: approval_ui.
+  # The upstream is never reached: every branch of the UI ends in kong.response.exit(). The
+  # service exists only because a route needs one.
+  # ===============================================================================================
+  - name: vard-approvals-sink
+    url: http://127.0.0.1:65535/never-reached
+    retries: 0
+    connect_timeout: 1000
+    tags: ["vard", "approvals"]
+    routes:
+      - name: approvals-route
+        paths: ["/approvals", "/vard"]
+        protocols: ["http", "https"]
+        strip_path: false
+        methods: ["GET", "POST"]
+        tags: ["vard", "approvals"]
+        plugins:
+          # Stock Kong protects the approval surface. One line, no custom auth code.
+          # `decided_by` on every approval record is the username basic-auth authenticated.
+          - name: basic-auth
+            enabled: true
+            config:
+              hide_credentials: true
+
+          - name: vard
+            enabled: true
+            config:
+              role: approval_ui
+              # Same dict as the gateway role - this is how a click releases a held call.
+              shm_name: vard
+              hold:
+                transport: block
+                approval_base_url: ${{ env "DECK_VARD_APPROVAL_BASE_URL" }}
+                hmac_secret: ${{ env "DECK_VARD_STATE_SECRET" }}
+
+consumers:
+  - username: demo-agent
+    custom_id: vard-demo-agent
+    tags: ["vard", "demo"]
+    keyauth_credentials:
+      - key: ${{ env "DECK_DEMO_AGENT_KEY" }}
+        tags: ["vard", "demo"]
+    # Enterprise consumer group. Drives the ai-mcp-proxy tool ACLs above.
+    groups:
+      - name: agents
+    # Stock OSS ACL groups, read by the `acl` plugin on the MCP route.
+    acls:
+      - group: agents
+        tags: ["vard", "demo"]
+      # <<< THE ONLY DIFF FROM 02.  One added group. The `acl` plugin on the MCP route
+      #     denies `quarantined`, and a deny entry beats every allow-list membership the
+      #     consumer holds, so `agents` above is now irrelevant. The agent is refused at
+      #     PRIORITY 950 and never reaches Vard at all.
+      - group: quarantined
+        tags: ["vard", "demo", "quarantine"]
+
+  # Two more agents on the same gateway, config only. They exist so quarantine can be shown
+  # taking one agent off while the others keep working: in 03-quarantine.yaml only `demo-agent`
+  # gains `- group: quarantined`, and these two never notice. The 24-call ledger and the live
+  # model calls use `demo-agent` only; nothing here drives traffic through these two.
+  - username: billing-agent
+    custom_id: vard-billing-agent
+    tags: ["vard", "billing"]
+    keyauth_credentials:
+      - key: ${{ env "DECK_BILLING_AGENT_KEY" }}
+        tags: ["vard", "billing"]
+    # Enterprise consumer group. Drives the ai-mcp-proxy tool ACLs above.
+    groups:
+      - name: agents
+    # Stock OSS ACL group, read by the `acl` plugin on the MCP route. Identical here and in
+    # 03-quarantine.yaml: this consumer never carries `quarantined`.
+    acls:
+      - group: agents
+        tags: ["vard", "billing"]
+
+  - username: sre-agent
+    custom_id: vard-sre-agent
+    tags: ["vard", "sre"]
+    keyauth_credentials:
+      - key: ${{ env "DECK_SRE_AGENT_KEY" }}
+        tags: ["vard", "sre"]
+    # Enterprise consumer group. Drives the ai-mcp-proxy tool ACLs above.
+    groups:
+      - name: agents
+    # Stock OSS ACL group, read by the `acl` plugin on the MCP route. Identical here and in
+    # 03-quarantine.yaml: this consumer never carries `quarantined`.
+    acls:
+      - group: agents
+        tags: ["vard", "sre"]
+
+  # The human. Deliberately NOT in the `agents` group and holds no API key: the identity that
+  # approves is not an identity that can call tools.
+  - username: approver
+    custom_id: vard-approver
+    tags: ["vard", "human"]
+    basicauth_credentials:
+      - username: ${{ env "DECK_VARD_APPROVAL_USER" }}
+        password: ${{ env "DECK_VARD_APPROVAL_PASS" }}
+        tags: ["vard", "human"]
+
+consumer_groups:
+  - name: agents
+    tags: ["vard"]
